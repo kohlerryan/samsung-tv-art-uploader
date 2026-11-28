@@ -756,6 +756,23 @@ class monitor_and_display:
                 self.log.debug('get_artmode() attempt %d failed: %s', attempt + 1, e)
         raise last_err if last_err else AssertionError('artmode query failed')
 
+    async def _tv_in_art_mode(self):
+        """The library's last-known art mode, asking the TV when it has none.
+
+        tv.art_mode is None until the TV has reported it, and from samsungframetv 4.2.0
+        it goes back to None whenever the connection is closed, including the library's
+        own reconnect after the TV drops the websocket. Reading None as "not in art
+        mode" would skip the rest of an upload batch with nothing to bring it back.
+        """
+        art_mode = self.tv.art_mode
+        if art_mode is None:
+            try:
+                art_mode = await self._query_artmode()
+            except Exception as e:
+                self.log.info('Could not confirm art mode (%s); treating the TV as not in art mode', e)
+                art_mode = False
+        return bool(art_mode)
+
     async def safe_in_artmode(self):
         """Return True if TV reports art mode; False on any error. Uses exponential backoff."""
         try:
@@ -915,9 +932,9 @@ class monitor_and_display:
             self._cache_standby_content_id(None, None)
         try:
             file_data, file_type = self.read_file(standby_path)
-            if file_data and self.tv.art_mode:
-                # self.tv.art_mode is True here (last-known WebSocket state), so we
-                # know the TV is in art mode.  Record this immediately so the
+            if file_data and await self._tv_in_art_mode():
+                # The TV is in art mode here (last-known WebSocket state, or just
+                # confirmed).  Record this immediately so the
                 # _publish_mqtt_state below carries in_art_mode: true instead of
                 # the stale bool(None)=false that would otherwise be retained
                 # until safe_in_artmode() finally succeeds.
@@ -1614,7 +1631,10 @@ class monitor_and_display:
                 continue
                 
             file_data, file_type = self.read_file(path)
-            if file_data and self.tv.art_mode:
+            if file_data and not await self._tv_in_art_mode():
+                self.log.warning('TV is not in art mode; skipping the remaining %d upload(s)', len(filenames) - idx)
+                break
+            if file_data:
                 self.log.info('uploading : {} to tv ({}/{})'.format(display_name, idx + 1, len(filenames)))
                 if progress_cb:
                     try:
@@ -1708,7 +1728,7 @@ class monitor_and_display:
         '''
         remove files from tv if tv is in art mode
         '''
-        if self.tv.art_mode:
+        if await self._tv_in_art_mode():
             self.log.info('removing files from tv : {}'.format(content_ids))
             await self.tv.delete_list(content_ids)
             await self.sync_file_list()
@@ -3969,7 +3989,7 @@ class monitor_and_display:
           - RuntimeError on other failures (not in art mode, file missing,
             image not currently uploaded, empty upload response).
         '''
-        if not self.tv.art_mode:
+        if not await self._tv_in_art_mode():
             raise RuntimeError('TV is not in art mode')
         # Locate the uploaded_files entry for this path
         info = None
