@@ -450,6 +450,8 @@ Logs showing `avahi-daemon failed to start` are most commonly caused by a missin
 
 **No entities in HA** — Confirm `SAMSUNG_TV_ART_MQTT_HOST` is set and that the broker is reachable from the container. Then add `SAMSUNG_TV_ART_MQTT_DISCOVERY=true` to enable HA MQTT Discovery so entities are auto-created.
 
+**MQTT broker not up yet when the container starts** (e.g. after a host reboot) — No restart needed. The uploader logs `MQTT broker <host>:<port> not reachable yet; retrying in the background`, keeps rotating artwork, and retries every 5–60 s. When the broker answers it logs `MQTT connected (CONNACK rc=0)`, subscribes, and publishes discovery and all current state, as it also does after every later reconnect.
+
 **Images not showing in HA card** — Open the browser console and look for `FRAME-TV-ART-CARD: computed bgUrl`. Mixed-content errors mean you need to use `image_path_https` or serve images from `/local`.
 
 **Check container logs:**
