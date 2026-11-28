@@ -1,7 +1,8 @@
-"""What uploader.py does when the TV library does not know the art mode.
+"""How uploader.py decides whether the TV is in art mode when the answer is not obvious.
 
 tv.art_mode is None until the TV has reported it, and from samsungframetv 4.2.0 again
-after every close of the connection. Runs against an in-memory stand-in for the TV:
+after every close of the connection. Art API 6.0 says art mode is on while the TV is
+in standby. Runs against an in-memory stand-in for the TV:
 
     python -m unittest discover -s tests -v
 """
@@ -22,12 +23,14 @@ FILES = ['one.png', 'two.png', 'three.png']
 
 
 class FakeTV:
-    """art_mode as the library keeps it, plus the two requests that ask the TV for it.
-    answers: 'on', 'off', or None for a TV that does not answer."""
+    """Art mode the way samsungframetv 4.2.0 reports it.
+    rest:    REST PowerState, 'on' or 'standby', or None when REST does not answer.
+    answers: the art channel's reply to get_artmode, 'on' or 'off', or None for no reply."""
 
-    def __init__(self, art_mode, answers='on'):
+    def __init__(self, art_mode, answers='on', rest='on'):
         self.art_mode = art_mode
         self.answers = answers
+        self.rest = rest
         self.queries = 0
         self.uploads = 0
 
@@ -39,17 +42,32 @@ class FakeTV:
         return self.answers
 
     async def in_artmode(self):
-        return self._reply() == 'on'
+        if self.rest == 'on':
+            return self._reply() == 'on'
+        self.art_mode = False
+        return False
 
     async def get_artmode(self):
         return self._reply()
+
+    async def get_power_state(self):
+        if self.rest is None:
+            return 'off'
+        try:
+            art = self._reply()
+        except RuntimeError:
+            art = None
+        state = {'on': 'art', 'off': 'tv', None: 'on'}[art] if self.rest == 'on' else 'standby'
+        if state != 'on':
+            self.art_mode = state == 'art'
+        return state
 
     async def upload(self, file_data, file_type='png', matte='none', portrait_matte='none'):
         self.uploads += 1
         return 'MY_F%04d' % self.uploads
 
 
-class UnknownArtModeTest(unittest.IsolatedAsyncioTestCase):
+class ArtModeTest(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -112,6 +130,21 @@ class UnknownArtModeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tv.queries, 0)
         self.assertEqual(len(warnings), 1)
         self.assertIn('TV is not in art mode', warnings[0])
+
+    async def test_standby_is_not_art_mode_even_when_the_art_channel_says_on(self):
+        self.mon.tv = tv = FakeTV(art_mode=True, answers='on', rest='standby')   # Art API 6.0, asleep
+
+        self.assertFalse(await self.mon._query_artmode())
+        self.assertIs(tv.art_mode, False)
+
+    async def test_art_channel_is_still_asked_when_the_library_cannot_name_the_state(self):
+        rest_silent = FakeTV(art_mode=None, answers='on', rest=None)
+        old_library = FakeTV(art_mode=None, answers='on', rest='standby')
+        old_library.get_power_state = None   # libraries before get_power_state()
+        for label, tv in (('REST does not answer', rest_silent), ('no get_power_state', old_library)):
+            with self.subTest(label):
+                self.mon.tv = tv
+                self.assertTrue(await self.mon._query_artmode())
 
 
 if __name__ == '__main__':

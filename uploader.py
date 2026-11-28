@@ -741,10 +741,16 @@ class monitor_and_display:
         on the REST PowerState field that legacy models (e.g. 17_KANTM_UHD, Art API
         1.07) omit — those make tv.on() False and tv.in_artmode() False even in Art
         Mode. Raises if the TV can't be queried at all, so callers can apply backoff.
+
+        The fallback is skipped when the library can name what the TV is doing instead
+        (standby, or on and showing TV): Art API 6.0 answers get_artmode() with 'on'
+        while the TV is in standby, so asking it there reports art mode on a sleeping TV.
         """
         try:
             if await self.tv.in_artmode():
                 return True
+            if await self._tv_power_state() in ('standby', 'tv'):
+                return False
         except Exception as e:
             self.log.debug('in_artmode() failed, falling back to get_artmode(): %s', e)
         last_err = None
@@ -755,6 +761,19 @@ class monitor_and_display:
                 last_err = e
                 self.log.debug('get_artmode() attempt %d failed: %s', attempt + 1, e)
         raise last_err if last_err else AssertionError('artmode query failed')
+
+    async def _tv_power_state(self):
+        """The TV library's power state: 'off' (REST did not answer), 'standby', 'tv',
+        'art' or 'on' (on, art mode unknown). None if the library has no
+        get_power_state() or the request failed."""
+        get_power_state = getattr(self.tv, 'get_power_state', None)
+        if get_power_state is None:
+            return None
+        try:
+            return await get_power_state()
+        except Exception as e:
+            self.log.debug('get_power_state() failed: %s', e)
+            return None
 
     async def _tv_in_art_mode(self):
         """The library's last-known art mode, asking the TV when it has none.
