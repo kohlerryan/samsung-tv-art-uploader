@@ -413,9 +413,13 @@ class monitor_and_display:
         # replicate. Instead we surface every option and react to the TV's
         # error -7 at apply time (revert + warn).
         self.ha_rest_enabled = False  # REST disabled in MQTT-only build
-        self._mqtt = None
+        self._mqtt = None                   # set on the first CONNACK; None means "nothing to publish to yet"
+        self._mqtt_is_connected = False
         self._presets_from_broker = False   # True once retained presets msg received
         self._presets_bootstrap_timer = None
+        self._selection_from_broker = False  # True once a selection msg arrived on the current connection
+        self._selection_bootstrap_timer = None
+        self._mqtt_republishing = False     # True while _republish_mqtt_state runs (publishes don't wait for PUBACK)
         self._mqtt_config_published = False
         # CSV metadata (optional)
         self.csv_path = os.environ.get('SAMSUNG_TV_ART_CSV_PATH', '/app/artwork_data.csv')
@@ -1235,9 +1239,13 @@ class monitor_and_display:
                 if mapped:
                     self.selected_collections = mapped
                     self._pending_selection_change = True
-                    # Reflect fallback selection on the shared state so UIs stay consistent
+                    # Reflect fallback selection on the shared state so UIs stay consistent.
+                    # Right after an MQTT connect a retained selection may still be on its
+                    # way; _bootstrap_selection_state publishes ours once that is ruled out.
                     try:
-                        self._publish_selected_collections_state()
+                        t = self._selection_bootstrap_timer
+                        if not (t and t.is_alive()):
+                            self._publish_selected_collections_state()
                     except Exception:
                         pass
                     self.log.info('No MQTT selection found; using fallback collections: %s', self.selected_collections)
@@ -2095,62 +2103,70 @@ class monitor_and_display:
             )
             if _cb_api is not None:
                 _client_kwargs['callback_api_version'] = _cb_api
-            self._mqtt = mqtt.Client(**_client_kwargs)
+            client = mqtt.Client(**_client_kwargs)
             if self.mqtt_username:
-                self._mqtt.username_pw_set(self.mqtt_username, self.mqtt_password)
+                client.username_pw_set(self.mqtt_username, self.mqtt_password)
             # Setup callbacks and logging
-            self._mqtt.on_connect = self._on_mqtt_connect
-            self._mqtt.on_disconnect = self._on_mqtt_disconnect_compat
-            self._mqtt.on_message = self._on_mqtt_message
+            client.on_connect = self._on_mqtt_connect
+            client.on_disconnect = self._on_mqtt_disconnect_compat
+            client.on_message = self._on_mqtt_message
             try:
                 # Use a compatibility wrapper so both paho v1 and v2 callback
                 # signatures are supported without warnings or crashes.
-                self._mqtt.on_publish = self._on_mqtt_publish_compat
+                client.on_publish = self._on_mqtt_publish_compat
             except Exception:
                 pass
             try:
-                self._mqtt.enable_logger()
+                client.enable_logger()
             except Exception:
                 pass
             try:
-                self._mqtt.reconnect_delay_set(min_delay=5, max_delay=60)
+                client.reconnect_delay_set(min_delay=5, max_delay=60)
             except Exception:
                 pass
-            # Connect and start network loop.
+            # Start the network loop and let it make the connection.
+            # connect() raises when the broker is unreachable (e.g. this container
+            # starting before the broker after a host reboot), which used to leave MQTT
+            # off for the life of the process. connect_async() + loop_start() gives the
+            # first attempt to paho's network thread, which keeps retrying with the
+            # reconnect_delay_set() backoff above until the broker answers.
+            # self._mqtt stays None until the first CONNACK (see _on_mqtt_connect), so
+            # until then the publish helpers skip instead of queueing QoS 1 messages in
+            # paho, which would be flushed, stale, on top of the fresh state later.
             # keepalive=30 keeps the connection alive through typical NAT session
             # timeouts (many routers close idle TCP sessions after 30-60 s).
-            self._mqtt.connect(self.mqtt_host, self.mqtt_port, keepalive=30)
-            self._mqtt.loop_start()
+            client.connect_async(self.mqtt_host, self.mqtt_port, keepalive=30)
+            client.loop_start()
             # Give it a brief moment to receive CONNACK
             for _ in range(20):
-                if getattr(self, '_mqtt_is_connected', False):
+                if self._mqtt_is_connected:
                     break
                 time.sleep(0.2)
-            if not getattr(self, '_mqtt_is_connected', False):
-                self.log.warning('MQTT: did not receive CONNACK yet; publishes may be dropped until connected')
+            if not self._mqtt_is_connected:
+                self.log.warning('MQTT broker %s:%d not reachable yet; retrying in the background '
+                                 '(state is published as soon as it connects)', self.mqtt_host, self.mqtt_port)
             # Subscribe to topics once connected (also repeated in on_connect)
             if self.selection_from_mqtt:
                 try:
-                    self._mqtt.subscribe(self.selection_mqtt_topic, qos=1)
+                    client.subscribe(self.selection_mqtt_topic, qos=1)
                 except Exception:
                     pass
             try:
-                self._mqtt.subscribe(f"{self.mqtt_cmd_prefix}/#", qos=1)
+                client.subscribe(f"{self.mqtt_cmd_prefix}/#", qos=1)
             except Exception:
                 pass
             try:
-                self._mqtt.subscribe(self.mqtt_slideshow_presets_topic, qos=1)
+                client.subscribe(self.mqtt_slideshow_presets_topic, qos=1)
             except Exception:
                 pass
             # Publish a diagnostic heartbeat to verify publish path
             try:
-                self._mqtt.publish('frame_tv/diag/online', 'online', qos=0, retain=False)
+                client.publish('frame_tv/diag/online', 'online', qos=0, retain=False)
             except Exception:
                 pass
             self.log.info('MQTT connect initiated to %s:%d', self.mqtt_host, self.mqtt_port)
         except Exception as e:
             self.log.warning('MQTT init failed: %s', e)
-            self._mqtt = None
 
     def _resolve_mqtt_client_id(self) -> str:
         """Return a stable, unique MQTT client_id for this container instance.
@@ -2324,6 +2340,7 @@ class monitor_and_display:
                     self._presets_bootstrap_timer.cancel()
                     self._presets_bootstrap_timer = None
             if self.selection_from_mqtt and topic == self.selection_mqtt_topic:
+                self._selection_from_broker = True
                 payload = msg.payload.decode('utf-8') if isinstance(msg.payload, (bytes, bytearray)) else str(msg.payload or '')
                 raw_cols = [c.strip() for c in (payload or '').split(',') if c.strip()]
                 # Map retained selections to artwork_dir folder names when possible
@@ -2377,6 +2394,23 @@ class monitor_and_display:
     def _on_mqtt_connect(self, client, userdata, flags, rc, properties=None):  # properties for MQTTv5 compatibility
         try:
             rc_val = getattr(rc, 'value', rc)
+            if rc_val == 0:
+                # The broker may hold a retained selection, which arrives right after
+                # the subscribe below; if it holds none (fresh broker, or one that lost
+                # its retained store) ours is published once that is clear, see
+                # _bootstrap_selection_state. Armed before the client is handed to the
+                # publish helpers, so nothing can publish our selection in between.
+                self._selection_from_broker = False
+                if self._selection_bootstrap_timer:
+                    self._selection_bootstrap_timer.cancel()
+                if self.selection_from_mqtt:
+                    t = threading.Timer(3.0, self._bootstrap_selection_state)
+                    t.daemon = True
+                    t.start()
+                    self._selection_bootstrap_timer = t
+                # May be the first CONNACK, long after startup: from here the publish
+                # helpers have a client to publish to.
+                self._mqtt = client
             self._mqtt_is_connected = (rc_val == 0)
             if rc_val == 0:
                 self.log.info('MQTT connected (CONNACK rc=0)')
@@ -2417,13 +2451,14 @@ class monitor_and_display:
                     t.daemon = True
                     t.start()
                     self._presets_bootstrap_timer = t
-                # Republish retained state so broker always has fresh data after reconnect
-                try:
-                    self._publish_collections_state()
-                    self._publish_settings_state()
-                    self._publish_matte_overrides()
-                except Exception:
-                    pass
+                # Republish retained state so broker always has fresh data after any
+                # (re)connect. Handed to the event loop, which owns the state being
+                # published, instead of running on paho's network thread.
+                loop = self._loop
+                if loop and loop.is_running():
+                    loop.call_soon_threadsafe(self._republish_mqtt_state)
+                else:
+                    self._republish_mqtt_state()
                 # Reset artwork state refresh timer so the main loop immediately
                 # re-publishes the current artwork state after any (re)connect.
                 self._last_state_publish = 0
@@ -2431,6 +2466,51 @@ class monitor_and_display:
                 self.log.warning('MQTT connect failed (rc=%s)', str(rc_val))
         except Exception:
             pass
+
+    def _republish_mqtt_state(self):
+        """Publish what a startup connect publishes; runs after every CONNACK, so a
+        broker that came up late (or lost its retained store) ends up with the same
+        topics as one that was there at startup."""
+        if not self._mqtt_is_connected:
+            return
+        # No PUBACK waits here: paho's thread can't deliver one while it is inside a
+        # callback (e.g. handling the retained selection that arrives right after
+        # connect), and each wait would freeze the TV monitoring loop for up to 5 s.
+        self._mqtt_republishing = True
+        try:
+            self._mqtt_config_published = False  # discovery + availability again
+            self._publish_mqtt_discovery()
+            self._publish_collections_discovery()
+            self._publish_settings_discovery()
+            self._publish_collections_state()
+            self._publish_settings_state()
+            self._publish_matte_overrides()
+            self._publish_slideshow_state()
+            self._publish_slideshow_available()
+            # The artwork itself is republished by the main loop (_last_state_publish),
+            # which only gets that far in art mode. Otherwise restore the sentinel that
+            # safe_in_artmode() published when the TV left art mode. During startup
+            # initialize() publishes the artwork state itself once it is sure of it.
+            if self._in_art_mode is False and not self._startup_in_progress:
+                self._publish_mqtt_state('Unavailable', 'unavailable', None)
+        except Exception as e:
+            self.log.warning('MQTT republish after connect failed: %s', e)
+        finally:
+            self._mqtt_republishing = False
+
+    def _bootstrap_selection_state(self):
+        """Publish the current selection if the broker sent none after connect.
+
+        Must not run while a retained selection could still be in flight: publishing a
+        different value at that point makes _on_mqtt_message adopt the two values in
+        turn, each echo triggering the next and each flagging a reseed.
+        """
+        if self._selection_from_broker or not self._mqtt_is_connected:
+            return
+        if not self.selected_collections:
+            return  # nothing chosen yet; initialize() publishes its fallback itself
+        self._publish_selected_collections_state()
+        self.log.info('No retained MQTT selection on broker; published current selection: %s', self.selected_collections)
 
     def _on_mqtt_disconnect(self, client, userdata, rc, properties=None):
         try:
@@ -3242,7 +3322,8 @@ class monitor_and_display:
             info = self._mqtt.publish(topic, payload, qos=qos, retain=retain)
             try:
                 # Wait briefly for publish; don't block forever
-                info.wait_for_publish(timeout=5.0)
+                if not self._mqtt_republishing:
+                    info.wait_for_publish(timeout=5.0)
             except Exception:
                 pass
             rc = getattr(info, 'rc', 0)
